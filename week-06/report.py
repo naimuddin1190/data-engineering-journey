@@ -5,6 +5,9 @@ import os
 import sys
 from datetime import date
 
+import dotenv
+import yaml
+
 VERSION = "0.1.0"
 
 DEFAULTS = {
@@ -16,6 +19,10 @@ DEFAULTS = {
 
 COLUMNS = ["order_id", "order_date", "customer_name", "item_name",
            "quantity", "amount", "payment", "status"]
+
+KEYS = ["source", "top", "by", "group"]
+
+ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 
 GROUP_COLUMN = {
     "item": "item_name",
@@ -124,6 +131,70 @@ def as_table(pairs, group, by):
     return "\n".join(lines)
 
 
+def mask(secret):
+    if not secret:
+        return "(not set)"
+    if len(secret) <= 11:
+        return "*" * len(secret)
+    return secret[:7] + "..." + secret[-4:]
+
+
+def load_env(path):
+    dotenv.load_dotenv(path, override=False)
+
+
+def load_yaml(path):
+    path = os.path.expanduser(path)
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    if not data:
+        return {}
+    values = {}
+    for key in KEYS:
+        if key in data:
+            values[key] = data[key]
+    return values
+
+
+def resolve_settings(args):
+    settings = dict(DEFAULTS)
+    origin = {}
+    for key in KEYS:
+        origin[key] = "default"
+
+    file_values = load_yaml(args.config)
+    for key in file_values:
+        settings[key] = file_values[key]
+        origin[key] = "config.yaml"
+
+    for key in KEYS:
+        env_name = "REPORT_" + key.upper()
+        if env_name in os.environ:
+            settings[key] = os.environ[env_name]
+            origin[key] = f"env ({env_name})"
+
+    for key in KEYS:
+        value = getattr(args, key)
+        if value is not None:
+            settings[key] = value
+            origin[key] = "command line"
+
+    try:
+        settings["top"] = int(settings["top"])
+    except ValueError:
+        raise ValueError(f"top must be a whole number, got {settings['top']!r} (from {origin['top']})")
+    if settings["top"] < 1:
+        raise ValueError(f"top must be 1 or more, got {settings['top']} (from {origin['top']})")
+    if settings["by"] not in ["revenue", "quantity"]:
+        raise ValueError(f"by must be revenue or quantity, got {settings['by']!r} (from {origin['by']})")
+    if settings["group"] not in GROUP_COLUMN:
+        raise ValueError(f"group must be item, customer or payment, got {settings['group']!r} (from {origin['group']})")
+
+    return settings, origin
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="report.py",
@@ -153,15 +224,17 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     setup_logging(args.log_level)
 
-    settings = dict(DEFAULTS)
-    if args.source is not None:
-        settings["source"] = args.source
-    if args.top is not None:
-        settings["top"] = args.top
-    if args.by is not None:
-        settings["by"] = args.by
-    if args.group is not None:
-        settings["group"] = args.group
+    load_env(ENV_FILE)
+
+    try:
+        settings, origin = resolve_settings(args)
+    except ValueError as err:
+        print("bad settings: " + str(err), file=sys.stderr)
+        return 2
+
+    for key in KEYS:
+        log.debug("%s = %s  (from %s)", key, settings[key], origin[key])
+    log.info("API key: %s", mask(os.environ.get("THELAGARI_API_KEY")))
 
     source = os.path.expanduser(settings["source"])
     if not os.path.exists(source):
